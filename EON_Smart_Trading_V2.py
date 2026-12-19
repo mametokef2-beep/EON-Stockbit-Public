@@ -1,4 +1,4 @@
-# EON V6.3.0 | Python standard library | Android / PC | research only
+# EON V6.4.0 | Python standard library | Android / PC | research only
 import datetime as dt, json, math, statistics as st, urllib.request, webbrowser, threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,22 +74,47 @@ def evaluate(rows,market,budget):
     if b['lot']<1 or b['rr']<2:reasons.append('Modal/risiko')
     if not 200<=b['price']:reasons.append('Harga minimum')
     return dict(**a,**b,reasons=reasons)
-def backtest(rows,market,budget):
-    # Fixed rules, final chronological 50%; next-session open, no overlapping positions.
-    start=max(100,int(len(rows)*.5));i=start;equity=budget;peak=budget;dd=0;pn=[]
-    while i<len(rows)-5:
-        a=evaluate(rows[i-99:i+1],market,equity)
+def simulate(rows,market,budget,start,end,horizon,signals):
+    i=start;equity=budget;peak=budget;dd=0;pn=[];eligible=0;unfilled=0
+    while i+horizon<end:
+        a=signals[i]
         if a['reasons']:i+=1;continue
-        entry=ceilprice(rows[i+1][1]*1.001); b=plan(entry,equity,a['ATR'])
-        if entry!=b['price'] or b['lot']<1 or b['rr']<2 or entry>a['price']:i+=1;continue
-        exitp=rows[i+5][4];j=i+5
-        for j0 in range(i+1,i+6):
+        eligible+=1
+        entry=ceilprice(rows[i+1][1]*1.001)
+        b=plan(entry,equity,a['ATR'])
+        if entry!=b['price'] or b['lot']<1 or b['rr']<2 or entry>a['price']:
+            unfilled+=1;i+=1;continue
+        exitp=rows[i+horizon][4];j=i+horizon
+        for j0 in range(i+1,i+horizon+1):
             _,o,h,l,c,v=rows[j0]
             if l<=b['stop']:exitp=min(o,b['stop']);j=j0;break
             if h>=b['target']:exitp=b['target'];j=j0;break
-        pnl=(floorprice(exitp*.999)*99.75-entry*100.15)*b['lot'];pn.append(pnl);equity+=pnl;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak);i=j
+        pnl=(floorprice(exitp*.999)*99.75-entry*100.15)*b['lot']
+        pn.append(pnl);equity+=pnl;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak);i=j
+    return pn,equity,dd,eligible,unfilled
+
+def backtest(rows,market,budget):
+    # Expanding chronological training, four forward test blocks.
+    n=len(rows);start=max(100,n//2)
+    signals={i:evaluate(rows[i-99:i+1],market,budget) for i in range(100,n)}
+    pn=[];equity=budget;peak=budget;dd=0;eligible=0;unfilled=0;chosen=[]
+    for fold in range(4):
+        lo=start+(n-start)*fold//4;hi=start+(n-start)*(fold+1)//4
+        if hi-lo<=5:continue
+        trials=[]
+        for h in range(1,6):
+            p,e,d,_,_=simulate(rows,market,budget,100,lo,h,signals)
+            trials.append((sum(p) if len(p)>=10 else float('-inf'),-h,h))
+        best=max(trials)
+        h=best[2] if math.isfinite(best[0]) else 5
+        chosen.append(str(h))
+        p,_,_,a,b=simulate(rows,market,equity,lo,hi,h,signals)
+        eligible+=a;unfilled+=b
+        for x in p:
+            pn.append(x);equity+=x;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak)
     pos=sum(x for x in pn if x>0);neg=-sum(x for x in pn if x<0)
-    return dict(trades=len(pn),win_rate=100*sum(x>0 for x in pn)/len(pn) if pn else None,net=sum(pn),drawdown=100*dd,profit_factor=pos/neg if neg else None,expectancy=st.mean(pn) if pn else None,period=str(rows[start][0]) if start<len(rows) else '-')
+    return dict(trades=len(pn),win_rate=100*sum(x>0 for x in pn)/len(pn) if pn else None,net=sum(pn),drawdown=100*dd,profit_factor=pos/neg if neg else None,expectancy=st.mean(pn) if pn else None,period=str(rows[start][0]) if start<n else '-',horizon_per_fold=', '.join(chosen),eligible_signals=eligible,unfilled=unfilled,method='Expanding walk-forward; fixed initial capital signal filter')
+
 def historical_gate(b):
     reasons=[]
     if b['trades']<50:reasons.append('Transaksi historis <50')
@@ -114,9 +139,9 @@ def scan(budget):
         except Exception as e:return dict(k=k,valid=False,reasons=[str(e)[:120]])
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(one,KODE))
     valid=sum(r['valid'] for r in results);blocked=valid<len(KODE)*.8 or (now.date()-day).days>4
-    picks=sorted([r for r in results if r['valid'] and not r['reasons']],key=lambda r:r['score'],reverse=True)
+    picks=sorted([r for r in results if r['valid'] and not r['reasons']],key=lambda r:(r['backtest']['expectancy'],r['score']),reverse=True)
     return dict(day=str(day),valid=valid,total=len(KODE),blocked=blocked,market=market_state(market,day),picks=[] if blocked else picks[:5],watch=sorted([r for r in results if r['valid'] and r['reasons']],key=lambda r:r['score'],reverse=True)[:5],results=results)
-PAGE='''<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EON V6.3</title><style> *{box-sizing:border-box}body{background:#101c2d;color:#e8f2ff;font:16px system-ui;margin:18px}main{max-width:800px;margin:auto}article,section{background:#1b3047;padding:16px;border-radius:14px;margin:14px 0}input,button{width:100%;padding:14px;border:0;border-radius:8px;font:inherit;margin:8px 0}button{background:#64e3b4;font-weight:bold}a{color:#64e3b4}small{color:#c2d1e1}pre{white-space:pre-wrap}table{width:100%;border-collapse:collapse}td{padding:7px;border-bottom:1px solid #40546b} </style><main><h1>EON SMART TRADING V6.3</h1><p>Diagnostik pasar + watchlist + validasi historis | Diagnostik koneksi</p><section>Modal (Rp)<input id="budget" type="number" value="500000"><button id="go">ANALISIS SAHAM</button><small>Yahoo Finance, bukan real-time. Tidak mengirim order. Bukan penasihat keuangan.</small></section><div id="out"></div><p>Filter historis: minimal 50 transaksi, win rate 50%, profit factor 1,5, expectancy dan laba positif, drawdown maksimal 10%. Ambang eksperimen, belum tervalidasi independen. Backtest pada separuh akhir data per saham, bukan portofolio. Drawdown berdasarkan transaksi tertutup. Data historis dapat terpengaruh aksi korporasi dan survivorship bias. Stop limit dapat gagal terjual. Periksa berita, suspensi, spread dan harga Stockbit secara manual.</p></main><script>const $=x=>document.getElementById(x),rp=x=>'Rp'+Math.round(x).toLocaleString('id-ID');function node(tag,s,parent){let e=document.createElement(tag);e.textContent=s;parent.append(e);return e}function table(obj,parent){let t=node('table','',parent);for(let [k,v] of Object.entries(obj)){let r=node('tr','',t);node('td',k,r);node('td',v===null?'N/A':typeof v==='number'?v.toLocaleString('id-ID',{maximumFractionDigits:2}):String(v),r)}}$('go').onclick=async()=>{let b=Number($('budget').value);if(!Number.isSafeInteger(b)||b<=0)return alert('Modal tidak valid');$('go').disabled=true;let out=$('out');out.textContent='Memindai data 5 tahun. Tunggu beberapa menit…';try{let r=await fetch('/scan?budget='+b);let d=await r.json();if(!r.ok)throw Error(d.error||'HTTP '+r.status);out.textContent='';node('h2',d.day+' | '+d.valid+'/'+d.total+' data valid',out);node('p',d.blocked?'LEWATI: data tidak cukup / usang':d.picks.length?'Kandidat lolos filter eksperimen, bukan instruksi beli':'TIDAK ADA KANDIDAT LOLOS — jangan memaksakan transaksi',out);let market=node('section','',out);node('h3','Kondisi IHSG',market);table(d.market,market);for(let a of d.picks){let c=node('article','',out);node('h2',a.k+' — '+a.score+'/100',c);table({'Harga acuan':rp(a.price),'Lot simulasi':a.lot,'Dana':rp(a.cost),'Target':rp(a.target),'Stop':rp(a.stop),'Laba estimasi':rp(a.gain),'Rugi estimasi':rp(a.loss),'Reward/risk':a.rr},c);let det=node('details','',c);node('summary','Indikator & skor',det);table(a.groups,det);table(Object.fromEntries(Object.entries(a).filter(([k,v])=>typeof v==='number'&&!['price','lot','cost','target','stop','gain','loss','rr','score'].includes(k))),det);node('h3','Backtest historis per saham',c);table(a.backtest,c);let link=node('a','Buka halaman saham Stockbit',c);link.href='https://stockbit.com/symbol/'+a.k;link.target='_blank';link.rel='noopener'}let watch=node('section','',out);node('h3','Watchlist — belum layak transaksi',watch);for(let a of d.watch){let w=node('details','',watch);node('summary',a.k+' — '+a.score+'/100',w);node('p',a.reasons.join('; '),w);table(a.groups,w);if(a.backtest)table(a.backtest,w);else node('p','Backtest belum dijalankan: skor di bawah 60.',w)}let det=node('details','',out);node('summary','Semua hasil pemindaian',det);for(let a of d.results){let item=node('details','',det);node('summary',a.k+' — '+(a.valid?a.score+'/100 ':'')+(a.reasons.join('; ')||'Lolos filter'),item);if(a.valid){table(a.groups,item);table({RS_IHSG:a.RS_IHSG,Liquidity:a.Liquidity,ATR:a.ATR},item)}if(a.backtest)table(a.backtest,item)}}catch(e){out.textContent='Analisis gagal: '+e.message}finally{$('go').disabled=false}};</script></html>'''
+PAGE='''<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EON V6.4</title><style> *{box-sizing:border-box}body{background:#101c2d;color:#e8f2ff;font:16px system-ui;margin:18px}main{max-width:800px;margin:auto}article,section{background:#1b3047;padding:16px;border-radius:14px;margin:14px 0}input,button{width:100%;padding:14px;border:0;border-radius:8px;font:inherit;margin:8px 0}button{background:#64e3b4;font-weight:bold}a{color:#64e3b4}small{color:#c2d1e1}pre{white-space:pre-wrap}table{width:100%;border-collapse:collapse}td{padding:7px;border-bottom:1px solid #40546b} </style><main><h1>EON SMART TRADING V6.4</h1><p>Diagnostik pasar + watchlist + validasi historis | Walk-forward 1–5 hari</p><section>Modal (Rp)<input id="budget" type="number" value="500000"><button id="go">ANALISIS SAHAM</button><small>Yahoo Finance, bukan real-time. Tidak mengirim order. Bukan penasihat keuangan.</small></section><div id="out"></div><p>Filter historis: minimal 50 transaksi, win rate 50%, profit factor 1,5, expectancy dan laba positif, drawdown maksimal 10%. Ambang eksperimen, belum tervalidasi independen. Walk-forward empat blok pada separuh akhir data per saham, bukan portofolio. Horizon dipilih dari data sebelumnya; default 5 hari jika sampel training kurang. Drawdown berdasarkan transaksi tertutup. Data historis dapat terpengaruh aksi korporasi dan survivorship bias. Stop limit dapat gagal terjual. Periksa berita, suspensi, spread dan harga Stockbit secara manual.</p></main><script>const $=x=>document.getElementById(x),rp=x=>'Rp'+Math.round(x).toLocaleString('id-ID');function node(tag,s,parent){let e=document.createElement(tag);e.textContent=s;parent.append(e);return e}function table(obj,parent){let t=node('table','',parent);for(let [k,v] of Object.entries(obj)){let r=node('tr','',t);node('td',k,r);node('td',v===null?'N/A':typeof v==='number'?v.toLocaleString('id-ID',{maximumFractionDigits:2}):String(v),r)}}$('go').onclick=async()=>{let b=Number($('budget').value);if(!Number.isSafeInteger(b)||b<=0)return alert('Modal tidak valid');$('go').disabled=true;let out=$('out');out.textContent='Memindai data 5 tahun. Tunggu beberapa menit…';try{let r=await fetch('/scan?budget='+b);let d=await r.json();if(!r.ok)throw Error(d.error||'HTTP '+r.status);out.textContent='';node('h2',d.day+' | '+d.valid+'/'+d.total+' data valid',out);node('p',d.blocked?'LEWATI: data tidak cukup / usang':d.picks.length?'Kandidat lolos filter eksperimen, bukan instruksi beli':'TIDAK ADA KANDIDAT LOLOS — jangan memaksakan transaksi',out);let market=node('section','',out);node('h3','Kondisi IHSG',market);table(d.market,market);for(let a of d.picks){let c=node('article','',out);node('h2',a.k+' — '+a.score+'/100',c);table({'Harga acuan':rp(a.price),'Lot simulasi':a.lot,'Dana':rp(a.cost),'Target':rp(a.target),'Stop':rp(a.stop),'Laba estimasi':rp(a.gain),'Rugi estimasi':rp(a.loss),'Reward/risk':a.rr},c);let det=node('details','',c);node('summary','Indikator & skor',det);table(a.groups,det);table(Object.fromEntries(Object.entries(a).filter(([k,v])=>typeof v==='number'&&!['price','lot','cost','target','stop','gain','loss','rr','score'].includes(k))),det);node('h3','Backtest historis per saham',c);table(a.backtest,c);let link=node('a','Buka halaman saham Stockbit',c);link.href='https://stockbit.com/symbol/'+a.k;link.target='_blank';link.rel='noopener'}let watch=node('section','',out);node('h3','Watchlist — belum layak transaksi',watch);for(let a of d.watch){let w=node('details','',watch);node('summary',a.k+' — '+a.score+'/100',w);node('p',a.reasons.join('; '),w);table(a.groups,w);if(a.backtest)table(a.backtest,w);else node('p','Backtest belum dijalankan: skor di bawah 60.',w)}let det=node('details','',out);node('summary','Semua hasil pemindaian',det);for(let a of d.results){let item=node('details','',det);node('summary',a.k+' — '+(a.valid?a.score+'/100 ':'')+(a.reasons.join('; ')||'Lolos filter'),item);if(a.valid){table(a.groups,item);table({RS_IHSG:a.RS_IHSG,Liquidity:a.Liquidity,ATR:a.ATR},item)}if(a.backtest)table(a.backtest,item)}}catch(e){out.textContent='Analisis gagal: '+e.message}finally{$('go').disabled=false}};</script></html>'''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlparse(self.path)
@@ -160,7 +185,7 @@ def startup_update():
 
 if __name__=='__main__':
     startup_update()
-    server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);print('EON V6.3 aktif: http://127.0.0.1:8765',flush=True)
+    server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);print('EON V6.4 aktif: http://127.0.0.1:8765',flush=True)
     try:webbrowser.open('http://127.0.0.1:8765')
     except Exception:pass
     server.serve_forever()
