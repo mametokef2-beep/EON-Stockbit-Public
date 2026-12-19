@@ -1,0 +1,147 @@
+# EON V6.1.0 | Python standard library | Android / PC | research only
+import datetime as dt, json, math, statistics as st, urllib.request, webbrowser, threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+WIB=dt.timezone(dt.timedelta(hours=7))
+KODE='BMRI BBRI BBNI TLKM ASII INDF UNTR ANTM PGAS KLBF BBCA BBTN BRIS BDMN BNGA BNLI BTPN NISP ARTO MEGA BTPS ADRO AADI PTBA ITMG HRUM INDY MEDC ELSA AKRA BUMI ADMR MBMA MDKA INCO TINS NCKL AMMN BRMS PSAB CTRA BSDE PWON SMRA LPKR DMAS PTPP WIKA WSKT ADHI JSMR CMNP TOWR TBIG MTEL ISAT WIFI EDGE EMTK SCMA MNCN BMTR GOTO BUKA BELI DCII DMMX MLPT ICBP MYOR ULTJ ROTI GOOD CLEO AMRT MIDI MAPI MAPA ERAA RALS LPPF UNVR SIDO KAEF HEAL MIKA SILO SRAJ PRDA TSPC SMGR INTP SMCB JPFA CPIN MAIN LSIP AALI'.split()
+def bars(k):
+    sym=k+'.JK' if k!='^JKSE' else k
+    url='https://query1.finance.yahoo.com/v8/finance/chart/'+sym+'?interval=1d&range=5y'
+    with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'}),timeout=15) as f:r=json.load(f)['chart']['result'][0]
+    if r['meta']['symbol']!=sym or r['meta']['currency']!='IDR':raise ValueError('Symbol/currency')
+    q=r['indicators']['quote'][0]; now=dt.datetime.now(WIB); out={}
+    for t,o,h,l,c,v in zip(r['timestamp'],*(q[x] for x in ['open','high','low','close','volume'])):
+        d=dt.datetime.fromtimestamp(t,WIB).date()
+        if d>now.date() or (d==now.date() and now.hour<17):continue
+        if all(x is not None and math.isfinite(x) for x in (o,h,l,c,v)) and 0<l<=min(o,c)<=max(o,c)<=h and v>=0:out[d]=(d,o,h,l,c,v)
+    return [out[d] for d in sorted(out)]
+def ema(a,n):
+    z=a[0]; out=[]
+    for x in a:z+=(x-z)*2/(n+1);out.append(z)
+    return out
+def tick(x):return 1 if x<200 else 2 if x<500 else 5 if x<2000 else 10 if x<5000 else 25
+def floorprice(x):return math.floor(x/tick(x))*tick(x)
+def ceilprice(x):return math.ceil(x/tick(x))*tick(x)
+def metrics(rows,market):
+    c=[r[4] for r in rows]; h=[r[2] for r in rows]; l=[r[3] for r in rows]; v=[r[5] for r in rows]; p=c[-1]
+    sma=lambda n:st.mean(c[-n:]); e9=ema(c,9)[-1];e21=ema(c,21)[-1];mac=[a-b for a,b in zip(ema(c,12),ema(c,26))]; hist=mac[-1]-ema(mac,9)[-1]
+    dif=[b-a for a,b in zip(c,c[1:])]; g=ema([max(0,x) for x in dif],27)[-1]; loss=ema([max(0,-x) for x in dif],27)[-1];rsi=100*g/(g+loss) if g+loss else 50
+    tr=[max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1])) for i in range(1,len(c))];atr=ema(tr,27)[-1]
+    plus=[];minus=[]
+    for i in range(1,len(c)):
+        u=h[i]-h[i-1];d=l[i-1]-l[i];plus.append(u if u>max(d,0) else 0);minus.append(d if d>max(u,0) else 0)
+    dx=[100*abs(a-b)/(a+b) if a+b else 0 for a,b in zip(ema(plus,27),ema(minus,27))];adx=ema(dx,27)[-1]
+    med=st.median(v[-21:-1]);rv=v[-1]/med if med else 0;obv=sum(v[i]*(1 if dif[i-1]>0 else -1 if dif[i-1]<0 else 0) for i in range(len(c)-20,len(c)))
+    support=min(l[-21:-1]);res=max(h[-21:-1]);sd=st.pstdev(c[-20:]);low=sma(20)-2*sd;high=sma(20)+2*sd;sto=100*(p-min(l[-14:]))/max(max(h[-14:])-min(l[-14:]),1e-9);roc=100*(p/c[-6]-1)
+    liq=st.median([a*b for a,b in zip(c[-20:],v[-20:])]);m=market.get(rows[-1][0]);m0=market.get(rows[-21][0]);rs=(p/c[-21]-m/m0)*100 if m and m0 else None
+    groups={'Tren':5*sum([p>sma(5),sma(5)>sma(20),sma(20)>sma(50),e9>e21]),'Momentum':5*sum([45<=rsi<=70,hist>0,0<roc<10]),'Volume':5*sum([rv>=1,rv>=1.5,obv>0]),'Struktur':5*sum([p>sma(20),p>=res or p>=res*.98,p<=high]),'Risiko':5*sum([.005<=atr/p<=.04,adx>=20,20<=sto<=90]),'Likuiditas':10 if liq>=1e10 else 0,'Pasar':10 if rs is not None and rs>0 else 0}
+    return dict(score=sum(groups.values()),groups=groups,SMA5=sma(5),SMA20=sma(20),SMA50=sma(50),EMA9=e9,EMA21=e21,RSI=rsi,MACD=mac[-1],Histogram=hist,ATR=atr,ADX=adx,RVOL=rv,OBV20=obv,BB_low=low,BB_high=high,Stochastic=sto,ROC5=roc,Support=support,Resistance=res,Liquidity=liq,RS_IHSG=rs)
+def plan(p,budget,atr):
+    p=floorprice(p); sl=ceilprice(p-max(p*.02,atr));tp=floorprice(p+max(p*.05,2.5*(p-sl)));cost=p*100.15;risk=cost-sl*99.75;gain=tp*99.75-cost
+    lot=max(0,min(int(budget/cost),int(budget*.02/risk))) if cost>0 and risk>0 and sl>0 and sl<p else 0
+    return dict(price=p,stop=sl,target=tp,lot=lot,cost=cost*lot,loss=risk*lot,gain=gain*lot,rr=gain/risk if risk>0 else 0)
+def market_state(market,day):
+    md=sorted(d for d in market if d<=day)[-20:]
+    if len(md)<20 or md[-1]!=day:return dict(status='DATA TIDAK LENGKAP',close=None,sma20=None)
+    close=market[md[-1]]; avg=st.mean(market[d] for d in md)
+    return dict(status='BULLISH / NETRAL' if close>=avg else 'BEARISH',close=close,sma20=avg)
+def evaluate(rows,market,budget):
+    a=metrics(rows[-100:],market);b=plan(rows[-1][4],budget,a['ATR']); reasons=[]
+    if a['score']<80:reasons.append('Skor <80')
+    if a['RS_IHSG'] is None:reasons.append('IHSG tidak lengkap')
+    elif a['RS_IHSG']<=0:reasons.append('Kinerja relatif IHSG lemah')
+    state=market_state(market,rows[-1][0])
+    if state['status']=='DATA TIDAK LENGKAP':reasons.append('Data IHSG tidak lengkap')
+    elif state['status']=='BEARISH':reasons.append('IHSG bearish: di bawah SMA20')
+    if a['Liquidity']<1e10 or rows[-1][5]<=0:reasons.append('Likuiditas')
+    if b['lot']<1 or b['rr']<2:reasons.append('Modal/risiko')
+    if not 200<=b['price']:reasons.append('Harga minimum')
+    return dict(**a,**b,reasons=reasons)
+def backtest(rows,market,budget):
+    # Fixed rules, final chronological 50%; next-session open, no overlapping positions.
+    start=max(100,int(len(rows)*.5));i=start;equity=budget;peak=budget;dd=0;pn=[]
+    while i<len(rows)-5:
+        a=evaluate(rows[i-99:i+1],market,equity)
+        if a['reasons']:i+=1;continue
+        entry=ceilprice(rows[i+1][1]*1.001); b=plan(entry,equity,a['ATR'])
+        if entry!=b['price'] or b['lot']<1 or b['rr']<2 or entry>a['price']:i+=1;continue
+        exitp=rows[i+5][4];j=i+5
+        for j0 in range(i+1,i+6):
+            _,o,h,l,c,v=rows[j0]
+            if l<=b['stop']:exitp=min(o,b['stop']);j=j0;break
+            if h>=b['target']:exitp=b['target'];j=j0;break
+        pnl=(floorprice(exitp*.999)*99.75-entry*100.15)*b['lot'];pn.append(pnl);equity+=pnl;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak);i=j
+    pos=sum(x for x in pn if x>0);neg=-sum(x for x in pn if x<0)
+    return dict(trades=len(pn),win_rate=100*sum(x>0 for x in pn)/len(pn) if pn else None,net=sum(pn),drawdown=100*dd,profit_factor=pos/neg if neg else None,expectancy=st.mean(pn) if pn else None,period=str(rows[start][0]) if start<len(rows) else '-')
+def historical_gate(b):
+    reasons=[]
+    if b['trades']<50:reasons.append('Transaksi historis <50')
+    if b['win_rate'] is None or b['win_rate']<50:reasons.append('Win rate <50% / N/A')
+    if b['profit_factor'] is None or b['profit_factor']<1.5:reasons.append('Profit factor <1,5 / N/A')
+    if b['expectancy'] is None or b['expectancy']<=0:reasons.append('Expectancy tidak positif')
+    if b['net']<=0:reasons.append('Laba historis tidak positif')
+    if b['drawdown']>10:reasons.append('Drawdown >10%')
+    return reasons
+
+def scan(budget):
+    marketrows=bars('^JKSE');day=marketrows[-1][0];market={r[0]:r[4] for r in marketrows}; now=dt.datetime.now(WIB)
+    def one(k):
+        try:
+            r=bars(k)
+            if len(r)<100 or r[-1][0]!=day:raise ValueError('Data pendek/tanggal berbeda')
+            a=evaluate(r,market,budget);a.update(k=k,valid=True)
+            if a['score']>=60:
+                a['backtest']=backtest(r,market,budget)
+                a['reasons'].extend(historical_gate(a['backtest']))
+            return a
+        except Exception as e:return dict(k=k,valid=False,reasons=[str(e)[:120]])
+    with ThreadPoolExecutor(max_workers=4) as pool:results=list(pool.map(one,KODE))
+    valid=sum(r['valid'] for r in results);blocked=valid<len(KODE)*.8 or (now.date()-day).days>4
+    picks=sorted([r for r in results if r['valid'] and not r['reasons']],key=lambda r:r['score'],reverse=True)
+    return dict(day=str(day),valid=valid,total=len(KODE),blocked=blocked,market=market_state(market,day),picks=[] if blocked else picks[:5],watch=sorted([r for r in results if r['valid'] and r['reasons']],key=lambda r:r['score'],reverse=True)[:5],results=results)
+PAGE='''<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EON V6.1</title><style> *{box-sizing:border-box}body{background:#101c2d;color:#e8f2ff;font:16px system-ui;margin:18px}main{max-width:800px;margin:auto}article,section{background:#1b3047;padding:16px;border-radius:14px;margin:14px 0}input,button{width:100%;padding:14px;border:0;border-radius:8px;font:inherit;margin:8px 0}button{background:#64e3b4;font-weight:bold}a{color:#64e3b4}small{color:#c2d1e1}pre{white-space:pre-wrap}table{width:100%;border-collapse:collapse}td{padding:7px;border-bottom:1px solid #40546b} </style><main><h1>EON SMART TRADING V6.1</h1><p>Diagnostik pasar + watchlist + validasi historis</p><section>Modal (Rp)<input id="budget" type="number" value="500000"><button id="go">ANALISIS SAHAM</button><small>Yahoo Finance, bukan real-time. Tidak mengirim order. Bukan penasihat keuangan.</small></section><div id="out"></div><p>Filter historis: minimal 50 transaksi, win rate 50%, profit factor 1,5, expectancy dan laba positif, drawdown maksimal 10%. Ambang eksperimen, belum tervalidasi independen. Backtest pada separuh akhir data per saham, bukan portofolio. Drawdown berdasarkan transaksi tertutup. Data historis dapat terpengaruh aksi korporasi dan survivorship bias. Stop limit dapat gagal terjual. Periksa berita, suspensi, spread dan harga Stockbit secara manual.</p></main><script>const $=x=>document.getElementById(x),rp=x=>'Rp'+Math.round(x).toLocaleString('id-ID');function node(tag,s,parent){let e=document.createElement(tag);e.textContent=s;parent.append(e);return e}function table(obj,parent){let t=node('table','',parent);for(let [k,v] of Object.entries(obj)){let r=node('tr','',t);node('td',k,r);node('td',v===null?'N/A':typeof v==='number'?v.toLocaleString('id-ID',{maximumFractionDigits:2}):String(v),r)}}$('go').onclick=async()=>{let b=Number($('budget').value);if(!Number.isSafeInteger(b)||b<=0)return alert('Modal tidak valid');$('go').disabled=true;let out=$('out');out.textContent='Memindai data 5 tahun. Tunggu beberapa menit…';try{let r=await fetch('/scan?budget='+b);if(!r.ok)throw Error('Data gagal');let d=await r.json();out.textContent='';node('h2',d.day+' | '+d.valid+'/'+d.total+' data valid',out);node('p',d.blocked?'LEWATI: data tidak cukup / usang':d.picks.length?'Kandidat lolos filter eksperimen, bukan instruksi beli':'TIDAK ADA KANDIDAT LOLOS — jangan memaksakan transaksi',out);let market=node('section','',out);node('h3','Kondisi IHSG',market);table(d.market,market);for(let a of d.picks){let c=node('article','',out);node('h2',a.k+' — '+a.score+'/100',c);table({'Harga acuan':rp(a.price),'Lot simulasi':a.lot,'Dana':rp(a.cost),'Target':rp(a.target),'Stop':rp(a.stop),'Laba estimasi':rp(a.gain),'Rugi estimasi':rp(a.loss),'Reward/risk':a.rr},c);let det=node('details','',c);node('summary','Indikator & skor',det);table(a.groups,det);table(Object.fromEntries(Object.entries(a).filter(([k,v])=>typeof v==='number'&&!['price','lot','cost','target','stop','gain','loss','rr','score'].includes(k))),det);node('h3','Backtest historis per saham',c);table(a.backtest,c);let link=node('a','Buka halaman saham Stockbit',c);link.href='https://stockbit.com/symbol/'+a.k;link.target='_blank';link.rel='noopener'}let watch=node('section','',out);node('h3','Watchlist — belum layak transaksi',watch);for(let a of d.watch){let w=node('details','',watch);node('summary',a.k+' — '+a.score+'/100',w);node('p',a.reasons.join('; '),w);table(a.groups,w);if(a.backtest)table(a.backtest,w);else node('p','Backtest belum dijalankan: skor di bawah 60.',w)}let det=node('details','',out);node('summary','Semua hasil pemindaian',det);for(let a of d.results){let item=node('details','',det);node('summary',a.k+' — '+(a.valid?a.score+'/100 ':'')+(a.reasons.join('; ')||'Lolos filter'),item);if(a.valid){table(a.groups,item);table({RS_IHSG:a.RS_IHSG,Liquidity:a.Liquidity,ATR:a.ATR},item)}if(a.backtest)table(a.backtest,item)}}catch(e){out.textContent='Gagal mengambil data. Cek internet / sumber data, coba lagi.'}finally{$('go').disabled=false}};</script></html>'''
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u=urlparse(self.path)
+        try:
+            if u.path=='/':data=PAGE.encode();typ='text/html; charset=utf-8'
+            elif u.path=='/scan':
+                b=int(parse_qs(u.query)['budget'][0]);
+                if not 0<b<=10**12:raise ValueError()
+                data=json.dumps(scan(b),allow_nan=False).encode();typ='application/json'
+            else:self.send_error(404);return
+        except Exception:self.send_error(503);return
+        self.send_response(200);self.send_header('Content-Type',typ);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+# Public distribution: no credentials. Trust the fixed HTTPS repository.
+def startup_update():
+    import os, sys, base64, hashlib
+    from pathlib import Path
+    if os.environ.get('EON_UPDATE_RUNNING')=='1':return
+    target=Path(__file__).resolve()
+    try:
+        url='https://api.github.com/repos/mametokef2-beep/EON-Stockbit-Public/contents/EON_Smart_Trading_V2.py'
+        req=urllib.request.Request(url,headers={'Accept':'application/vnd.github+json','User-Agent':'EON-HP'})
+        with urllib.request.urlopen(req,timeout=8) as f:data=json.load(f)
+        if data.get('type')!='file' or data.get('encoding')!='base64':raise ValueError('Format')
+        new=base64.b64decode(data['content'])
+        if hashlib.sha1(('blob '+str(len(new))+'\0').encode()+new).hexdigest()!=data['sha']:raise ValueError('Integrity')
+        if new==target.read_bytes():return
+        if not new.startswith(b'# EON V'):raise ValueError('Invalid program')
+        compile(new,str(target),'exec')
+        backup=target.with_suffix('.bak');temp=target.with_suffix('.tmp')
+        backup.write_bytes(target.read_bytes());temp.write_bytes(new);temp.replace(target)
+        print('Update berhasil. Menjalankan versi terbaru...',flush=True)
+        os.environ['EON_UPDATE_RUNNING']='1'
+        try:os.execv(sys.executable,[sys.executable,str(target)])
+        except OSError:
+            print('Buka ulang program untuk versi terbaru.',flush=True)
+    except Exception as e:
+        print('Update dilewati:',type(e).__name__,flush=True)
+
+if __name__=='__main__':
+    startup_update()
+    server=ThreadingHTTPServer(('127.0.0.1',8765),Handler);print('EON V6.1 aktif: http://127.0.0.1:8765',flush=True)
+    try:webbrowser.open('http://127.0.0.1:8765')
+    except Exception:pass
+    server.serve_forever()
