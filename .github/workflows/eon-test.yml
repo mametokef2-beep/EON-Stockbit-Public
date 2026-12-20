@@ -49,3 +49,24 @@ jobs:
           assert m[-1][0]==r[-1][0]
           print(e.backtest(r,{x[0]:x[4] for x in m},500000))
           PY
+
+      - name: Full live market scan
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          import tempfile, pathlib, time, json
+          with tempfile.TemporaryDirectory() as t:
+              e.__file__=str(pathlib.Path(t)/'app.py')
+              start=time.monotonic()
+              def progress(n):
+                  if n%10==0 or n>=98: print('Progress',n,flush=True)
+              d=e.scan(500000,progress,98)
+              print('SUMMARY',json.dumps({k:v for k,v in d.items() if k not in ('results','watch')},allow_nan=False))
+              for a in d['results']:
+                  if 'backtest' in a or not a['valid']:
+                      print('DETAIL',a['k'],a['reasons'],a.get('backtest'))
+              print('SECONDS',time.monotonic()-start)
+              assert d['total']==98 and d['valid']>=79
+              assert d['attempted']==5 and d['validated']==5
+              assert not d['picks']
+          PY
