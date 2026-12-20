@@ -1,0 +1,51 @@
+name: EON automated tests
+on:
+  push:
+    paths:
+      - 'EON_Smart_Trading_V2.py'
+      - '.github/workflows/eon-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile EON_Smart_Trading_V2.py
+      - name: Offline full scan and checkpoint
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          import datetime as dt, tempfile, pathlib, json, time
+          with tempfile.TemporaryDirectory() as t:
+              e.__file__=str(pathlib.Path(t)/'app.py')
+              day=dt.datetime.now(e.WIB).date()
+              rows=[(day-dt.timedelta(days=1199-i),1000+i,1010+i,990+i,1000+i,20000000) for i in range(1200)]
+              e.bars=lambda k:rows
+              e.time.sleep=lambda n:None
+              start=time.monotonic()
+              progress=[]
+              result=e.scan(500000,progress.append,98)
+              assert result['total']==98 and result['valid']==98, result['valid']
+              assert result['attempted']==5 and result['validated']==5, result['validated']
+              assert result['picks']==[]
+              json.dumps(result,allow_nan=False)
+              assert progress[-1]==103
+              assert json.loads((pathlib.Path(t)/'EON_scan_checkpoint.json').read_text())['complete']
+              print('PASS synthetic scan',result['valid'],result['validated'],'seconds',time.monotonic()-start)
+          PY
+      - name: Live provider smoke test
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          m=e.bars('^JKSE')
+          r=e.bars('TLKM')
+          print('Provider dates and closes:',m[-1],r[-1])
+          assert m[-1][0]==r[-1][0]
+          print(e.backtest(r,{x[0]:x[4] for x in m},500000))
+          PY
