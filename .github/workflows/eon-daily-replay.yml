@@ -51,7 +51,8 @@ jobs:
                       rec.update(open=o,high=h,low=l,close=c,direction_correct=c>a['price'])
                       if o>a['price'] or v<=0: rec['status']='UNFILLED'
                       else:
-                          entry=a['price']
+                          entry=e.ceilprice(o*1.001)
+                          if entry>a['price']: entry=a['price']
                           exitp=min(o,a['stop']) if l<=a['stop'] else a['target'] if h>=a['target'] else c
                           rec['status']='STOP' if l<=a['stop'] else 'TARGET' if h>=a['target'] else 'CLOSE'
                           rec['pnl']=(e.floorprice(exitp*.999)*99.75-entry*100.15)*a['lot']
@@ -61,6 +62,7 @@ jobs:
               print('DAILY',json.dumps(rec,allow_nan=False),flush=True)
           filled=[r for r in results if r['status'] in ('STOP','TARGET','CLOSE')]
           print('ONE_DAY',json.dumps(results[-1]))
+          print('DIRECTION',sum(r.get('direction_correct',False) for r in results),len(results))
           print('SUMMARY',json.dumps(dict(days=len(results),filled=len(filled),wins=sum(r['pnl']>0 for r in filled),target_hits=sum(r['status']=='TARGET' for r in filled),net=equity-500000,status_counts=dict(collections.Counter(r['status'] for r in results)))))
           print('LIMITATIONS current universe survivorship bias; daily OHLC conservative stop-first; no intraday fill guarantee; baseline ignores technical vetoes except sizing liquidity price reward-risk; not a validated trading strategy')
           PY
