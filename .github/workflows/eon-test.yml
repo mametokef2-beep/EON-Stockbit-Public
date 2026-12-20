@@ -70,3 +70,31 @@ jobs:
               assert d['attempted']==5 and d['validated']==5
               assert not d['picks']
           PY
+
+      - name: Historical filter audit
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          from collections import Counter
+          m=e.bars('^JKSE')
+          market={x[0]:x[4] for x in m}
+          for k in ['JSMR','TLKM','ASII','BBCA','AMMN']:
+              rows=e.bars(k)
+              regime=e.market_state(market,rows[-1][0])['status']
+              counts=Counter()
+              sole=Counter()
+              n=0
+              eligible=0
+              for i in range(max(100,len(rows)//2),len(rows)):
+                  if e.market_state(market,rows[i][0])['status']!=regime: continue
+                  n+=1
+                  a=e.evaluate(rows[i-99:i+1],market,500000)
+                  reasons=a['reasons']
+                  counts.update(reasons)
+                  if len(reasons)==1: sole.update(reasons)
+                  if not reasons: eligible+=1
+              print('AUDIT',k,'regime_days',n,'eligible',eligible,'rejections',dict(counts),'sole_blocker',dict(sole),flush=True)
+              for b in [500000,1000000,2000000]:
+                  a=e.evaluate(rows[-100:],market,b)
+                  print('SIZING',k,b,'price',a['price'],'lot',a['lot'],'risk',a['loss'],'rr',a['rr'],flush=True)
+          PY
