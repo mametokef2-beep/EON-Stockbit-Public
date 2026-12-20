@@ -1,0 +1,66 @@
+name: EON daily historical replay
+on:
+  push:
+    paths:
+      - '.github/workflows/eon-daily-replay.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: One day and 30 session baseline
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          import json, collections
+          m=e.bars('^JKSE')
+          market={r[0]:r[4] for r in m}
+          dates=[r[0] for r in m]
+          universe={}
+          for k in e.KODE:
+              try:
+                  rows=e.bars(k)
+                  universe[k]=(rows,{r[0]:i for i,r in enumerate(rows)})
+              except Exception as ex: print('UNAVAILABLE',k,str(ex),flush=True)
+          print('UNIVERSE',len(universe),len(e.KODE))
+          equity=500000
+          results=[]
+          for d0,d1 in zip(dates[-31:-1],dates[-30:]):
+              candidates=[]
+              for k,(rows,idx) in universe.items():
+                  i=idx.get(d0,-1)
+                  if i<99: continue
+                  a=e.evaluate(rows[i-99:i+1],market,equity)
+                  if a['lot']>0 and a['price']>=200 and a['Liquidity']>=1e10 and a['rr']>=2:
+                      candidates.append((a['score'],k,a))
+              rec=dict(signal_date=str(d0),test_date=str(d1),eligible=len(candidates),status='NO_CANDIDATE',pnl=0)
+              if candidates:
+                  _,k,a=sorted(candidates,key=lambda x:(-x[0],x[1]))[0]
+                  rec.update(ticker=k,score=a['score'],limit=a['price'],target=a['target'],stop=a['stop'],lot=a['lot'])
+                  rows,idx=universe[k]
+                  if d1 not in idx: rec['status']='MISSING_NEXT_BAR'
+                  else:
+                      _,o,h,l,c,v=rows[idx[d1]]
+                      rec.update(open=o,high=h,low=l,close=c,direction_correct=c>a['price'])
+                      if o>a['price'] or v<=0: rec['status']='UNFILLED'
+                      else:
+                          entry=a['price']
+                          exitp=min(o,a['stop']) if l<=a['stop'] else a['target'] if h>=a['target'] else c
+                          rec['status']='STOP' if l<=a['stop'] else 'TARGET' if h>=a['target'] else 'CLOSE'
+                          rec['pnl']=(e.floorprice(exitp*.999)*99.75-entry*100.15)*a['lot']
+                          equity+=rec['pnl']
+              rec['equity']=equity
+              results.append(rec)
+              print('DAILY',json.dumps(rec,allow_nan=False),flush=True)
+          filled=[r for r in results if r['status'] in ('STOP','TARGET','CLOSE')]
+          print('ONE_DAY',json.dumps(results[-1]))
+          print('SUMMARY',json.dumps(dict(days=len(results),filled=len(filled),wins=sum(r['pnl']>0 for r in filled),target_hits=sum(r['status']=='TARGET' for r in filled),net=equity-500000,status_counts=dict(collections.Counter(r['status'] for r in results)))))
+          print('LIMITATIONS current universe survivorship bias; daily OHLC conservative stop-first; no intraday fill guarantee; baseline ignores technical vetoes except sizing liquidity price reward-risk; not a validated trading strategy')
+          PY
