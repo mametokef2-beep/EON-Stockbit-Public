@@ -1,0 +1,33 @@
+name: EON cloud research report
+on:
+  push:
+    paths:
+      - '.github/workflows/eon-cloud-report.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Generate standalone report
+        run: |
+          python - <<'PY'
+          import EON_Smart_Trading_V2 as e
+          import html, pathlib, datetime
+          d=e.scan(500000,lambda n:print(n,flush=True),98)
+          esc=lambda x:html.escape(str(x))
+          rows=''.join('<tr><td>'+esc(a['k'])+'</td><td>'+esc(a.get('score','-'))+'</td><td>'+esc('; '.join(a['reasons']))+'</td></tr>' for a in d['watch'])
+          page='<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EON Cloud</title><style>body{font:16px system-ui;background:#101c2d;color:#e8f2ff;margin:20px}main{max-width:800px;margin:auto}td,th{padding:8px;border-bottom:1px solid #40546b}table{width:100%;border-collapse:collapse}</style><main><h1>EON CLOUD — Uji riset</h1><p>Strategi belum tervalidasi. Tidak ada sinyal beli.</p><p>Data: '+esc(d['day'])+' | Dibuat UTC: '+esc(datetime.datetime.now(datetime.timezone.utc).isoformat())+'</p><p>Data valid: '+esc(d['valid'])+'/'+esc(d['total'])+' | Backtest: '+esc(d['validated'])+'/'+esc(d['attempted'])+'</p><p>IHSG: '+esc(d['market']['status'])+'</p><h2>Pantauan riset, bukan rekomendasi</h2><table><tr><th>Saham</th><th>Skor</th><th>Alasan</th></tr>'+rows+'</table><p>Data Yahoo Finance bukan real-time dan belum diverifikasi independen. Modal simulasi Rp500.000. Laporan statis, bukan transaksi otomatis.</p></main></html>'
+          pathlib.Path('index.html').write_text(page,encoding='utf-8')
+          assert 'EON CLOUD' in page and d['total']==98
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eon-mobile-report
+          path: index.html
